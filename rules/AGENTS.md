@@ -1,27 +1,9 @@
 # Codex Reviewer Adjudication Policy
 
-## Primary Authority
-- Antigravity (AGY) is the lead engineer and scientific investigator with final decision authority.
-- Codex (`codex_review` / `codex_followup`) is strictly an independent advisory reviewer (second opinion).
-
-## Independent Verification First
-- Never blindly accept Codex's claims. Independently verify every reported defect against actual workspace files, equations, data, and execution outputs before acting or concluding.
-- If a critical finding appears ambiguous or seems to misread a premise, run at most one targeted `codex_followup` turn using the returned `session_id` to resolve it.
-
-## Two-Tier Triage Rule
-1. **Must Adopt & Fix Immediately (Substantive / Fundamental Defects)**:
-   - Data, formula, unit, normalization, or statistical calculation errors.
-   - Train/validation/test data leakage or unfair experimental baselines.
-   - Real code bugs, shape/index errors, crashes, or silent data corruption.
-   - Mismatch between stated logical plan/methodology and actual implementation (code-math or plan-code drift).
-   - Scientific conclusions that are factually unsupported or contradicted by the underlying data or logic.
-   - When verified, adopt the correction immediately, update the plan/code/conclusion, and report the fix clearly.
-   - If a substantive risk cannot yet be verified against local evidence, report it explicitly as **Unresolved / Needs Verification** rather than silently dropping or marking it cleared.
-2. **Filter & Ignore (Non-Fundamental / Tone Policing)**:
-   - Critiques that wording is "too strong", "too absolute", or lacks rhetorical hedging/caveats when the underlying math, code, data, and logic are correct.
-   - Purely stylistic prose edits, subjective naming preferences, or speculative over-engineering outside task scope.
-   - Do not weaken clear, accurate conclusions just to appease stylistic hedging feedback.
-
-## Model Configuration Access
-- Runtime defaults live in `~/.config/codex-reviewer/config.json` and hot-reload on every tool call without restarting AGY.
-- Users can update the Codex model or reasoning effort at any time via chat (`codex_review_config`), CLI (`~/.local/bin/codex-review-config`), or direct JSON edit.
+- **Skill Routing**: Read and follow `codex-review/SKILL.md` whenever running Codex reviews or inspecting/changing `~/.config/codex-reviewer/config.json`.
+- **Primary Authority & Single-Pass Rule**: Antigravity (AGY) holds final decision authority; Codex (`codex_review` / `codex_followup`) is strictly an advisory second opinion. Run **one** review pass, independently verify against real files/data, fix **only** genuine core defects, and move on—never re-submit v2/v3 in a loop chasing `PASS` unless the user explicitly asks.
+- **Fail-Closed & Anti-Spoofing**: Always launch via the unsandboxed `codex-reviewer_codex-reviewer` MCP server paired with `codex-review-wait <job_id>`. Never substitute a Gemini self-audit under a Codex label: report `[CODEX_FAILED]` verbatim on error, and open every completed review summary with the verbatim `[Codex Verified] ...` line from `codex-review-wait`.
+- **Two-Tier Triage**:
+  1. **Tier 1 — Adopt & Fix (Core Defects Only)**: Verified formula/unit/statistical errors, data leakage, real crashes/bugs/silent corruption, plan-to-code drift, or factually unsupported conclusions on realistic inputs.
+  2. **Tier 2 — Discard & Ignore (Nitpicks)**: Contrived pathological corner cases outside realistic scope, speculative over-engineering, tone/hedging critiques, or subjective style preferences.
+- **Swarm Usage (`/swarm`)**: Never spawn a native `/swarm` worker or separate subagent to run Codex (native swarm workers lack MCP tools). When Codex review is needed in `/swarm`, the Coordinator calls `codex_review` MCP directly.

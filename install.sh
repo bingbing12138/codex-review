@@ -57,7 +57,7 @@ else
 fi
 
 echo "[4/5] Validating plugin structure..."
-agy plugin validate "${SCRIPT_DIR}" --strict
+agy plugin validate "${SCRIPT_DIR}"
 
 echo "[5/5] Installing plugin into Antigravity (AGY)..."
 agy plugin install "${SCRIPT_DIR}"

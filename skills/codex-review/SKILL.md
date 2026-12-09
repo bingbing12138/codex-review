@@ -9,7 +9,9 @@ description: >-
 
 # Codex Second-Opinion Review Workflow
 
-This plugin runs **all reviews as detached, unlimited-duration background jobs** via MCP (`codex_review`, `codex_followup`, `codex_review_status`, `codex_review_config`) paired with a sandbox-safe local waiter (`codex-review-wait`)—giving you **no runtime cap (30+ min supported)**, **zero network permission prompts**, and **zero polling**.
+> **Swarm Note**: Inside an active `/swarm` session, do **NOT** spawn a native `/swarm` worker or extra subagent to run Codex (native swarm workers lack MCP tools and fail in the terminal sandbox). Instead, when a Codex review is needed, the Coordinator calls `codex_review` MCP + `codex-review-wait` directly using this skill.
+
+This plugin runs **all reviews as detached, unlimited-duration background jobs** via MCP (`codex_review`, `codex_followup`, `codex_review_status`, `codex_review_config`) paired with a sandbox-safe local waiter (`codex-review-wait`)—giving you **no runtime cap (30+ min supported)**, **unsandboxed MCP network reliability**, **zero polling**, and **fail-closed `[Codex Verified]` attestation**.
 
 ## 1. Prepare a De-Biased Review Packet
 
@@ -45,19 +47,23 @@ After results return:
 1. **Independently inspect** every `[FUNDAMENTAL / MUST-FIX]` and `[VERIFY / EDGE-CASE RISKS]` item against actual code, formulas, and outputs in the workspace.
 2. **Optional 1-turn follow-up**: Only if a critical claim appears to rest on a misread file or missing premise, call `codex_followup` with the returned `session_id` (then `codex-review-wait <new_job_id>`) to resolve it cleanly.
 
-## 4. Two-Tier Adjudication (AGY Remains Primary)
+## 4. Fail-Closed Attestation & Two-Tier Adjudication (AGY Remains Primary)
 
-Apply strict triage before changing code, plans, or conclusions:
+- **Fail-Closed Rule (Zero Silent Fallback)**: If `codex-review-wait` exits non-zero or prints `[CODEX_FAILED]`, **NEVER** substitute a Gemini self-audit under a Codex label. Report `[CODEX_FAILED]` verbatim with `job_id` and the raw error, and ask the user whether to retry or proceed without Codex.
+- **Mandatory Attestation**: Always preserve and show the verbatim `[Codex Verified] job_id=... | model=... | session_id=... | elapsed=...s | state=completed | launch_via=mcp` line from `codex-review-wait` at the top of your summary (you can also verify any past job anytime with `codex-review-wait --verify <job_id>`).
 
-- **Adopt & Fix Immediately (Substantive / Fundamental Defects)**:
-  - Verified data, formula, unit, or statistical calculation errors.
+Codex (`high`/`xhigh`) has an adversarial bias to invent edge cases and output `NEEDS_CORRECTION` indefinitely. **Never blindly obey all Codex claims, and NEVER re-run `codex_review` in a loop chasing a `PASS`** (1 review pass -> verify & fix core items only -> done, unless the user explicitly asks for another pass):
+
+- **Tier 1 — Adopt & Fix Immediately (Core / Fundamental Defects ONLY)**:
+  - Verified data, formula, unit, normalization, or statistical calculation errors on realistic inputs.
   - Data leakage, flawed controls, or invalid experimental comparisons.
-  - Confirmed code bugs, shape/index errors, or silent data corruption.
-  - Infeasible/contradictory plan steps or mismatch between stated plan/method and actual implementation.
+  - Confirmed crashes, broken commands/imports, shape/index errors, or silent data corruption.
+  - Real mismatch between stated plan/method and actual implementation (plan-to-code drift).
   - Conclusions factually invalidated by the data or equations.
-- **Ignore & Preserve Original Stance (Non-Fundamental / Tone Policing)**:
-  - Claims that wording is *"too strong"*, *"too absolute"*, or needs more hedging/caveats when the underlying math, data, and code are correct.
-  - Purely stylistic prose edits, subjective naming preferences, or speculative over-engineering.
+- **Tier 2 — Filter & Ignore (Minor / Contrived / Over-Engineering Nitpicks — DO NOT FIX)**:
+  - Contrived pathological corner cases outside realistic task scope (e.g., `10**400` giant ints, `1e308` / `2**-1074` IEEE-754 subnormal extremes, or machine-epsilon rounding quirks—unless building an extreme-precision math library).
+  - Claims that wording is *"too strong"*, *"too absolute"*, or needs hedging when the math, data, and code are sound.
+  - Purely stylistic edits, subjective naming preferences, or speculative defensive over-engineering that bloats clean code.
 
 ## 5. Report Concisely to the User
 

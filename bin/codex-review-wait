@@ -40,6 +40,53 @@ def _resolve_job_dir(job_id: str) -> Path:
     return job_dir
 
 
+def format_attestation(done: dict[str, Any]) -> str:
+    """Return canonical machine-verified attestation line from done.json."""
+    existing = done.get("attestation")
+    if isinstance(existing, str) and existing.strip():
+        return existing.strip()
+    job_id = str(done.get("job_id") or "unknown")
+    model = str(done.get("model") or "unknown")
+    effort = str(done.get("reasoning_effort") or "model-default")
+    session_id = str(done.get("session_id") or "unavailable")
+    elapsed = done.get("elapsed_sec")
+    elapsed_str = f"{elapsed}s" if elapsed is not None else "unknown"
+    state = str(done.get("state") or "unknown")
+    is_error = bool(done.get("is_error"))
+    launch_via = str(done.get("launch_via") or "unknown")
+    if state == "completed" and not is_error:
+        return (
+            f"[Codex Verified] job_id={job_id} | model={model} ({effort}) | "
+            f"session_id={session_id} | elapsed={elapsed_str} | state=completed | launch_via={launch_via}"
+        )
+    return (
+        f"[CODEX_FAILED] job_id={job_id} | model={model} ({effort}) | "
+        f"state={state} | elapsed={elapsed_str} | launch_via={launch_via} | "
+        "DO NOT substitute a Gemini self-audit under a Codex label"
+    )
+
+
+def verify_job(job_id: str) -> int:
+    """Non-blocking verification of a finished Codex job's real execution status."""
+    job_dir = _resolve_job_dir(job_id)
+    done_path = job_dir / "done.json"
+    if not done_path.exists():
+        status_path = job_dir / "status.json"
+        state = "running"
+        if status_path.exists():
+            try:
+                state = str(json.loads(status_path.read_text(encoding="utf-8")).get("state") or "running")
+            except json.JSONDecodeError:
+                pass
+        print(f"[CODEX_PENDING] job_id={job_id} | state={state} | job has not completed yet")
+        return 1
+    done = json.loads(done_path.read_text(encoding="utf-8"))
+    attestation = format_attestation(done)
+    print(attestation)
+    ok = done.get("state") == "completed" and not done.get("is_error")
+    return 0 if ok else 1
+
+
 def wait_for_job(job_id: str, poll_interval: float = 1.0, out_file: str | None = None) -> int:
     """Wait locally for done.json without network access, then print the finished report."""
     job_dir = _resolve_job_dir(job_id)
@@ -50,6 +97,7 @@ def wait_for_job(job_id: str, poll_interval: float = 1.0, out_file: str | None =
     while True:
         if done_path.exists():
             done = json.loads(done_path.read_text(encoding="utf-8"))
+            attestation = format_attestation(done)
             report_text = (
                 report_path.read_text(encoding="utf-8").strip()
                 if report_path.exists()
@@ -61,9 +109,15 @@ def wait_for_job(job_id: str, poll_interval: float = 1.0, out_file: str | None =
                 saved_path.parent.mkdir(parents=True, exist_ok=True)
                 saved_path.write_text(report_text + "\n", encoding="utf-8")
 
+            print(attestation)
             print(f"- **saved_report**: `{saved_path}`\n")
-            print(report_text)
-            return 1 if done.get("is_error") else 0
+            if report_text.startswith(attestation):
+                trimmed = report_text[len(attestation):].lstrip("\r\n")
+                print(trimmed)
+            else:
+                print(report_text)
+            ok = done.get("state") == "completed" and not done.get("is_error")
+            return 0 if ok else 1
 
         if status_path.exists():
             try:
@@ -113,6 +167,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--out",
         help="Optional extra path to copy the final markdown report.",
     )
+    parser.add_argument(
+        "--verify",
+        action="store_true",
+        help="Non-blocking check: print [Codex Verified] / [CODEX_FAILED] attestation and exit 0 only if completed.",
+    )
     return parser
 
 
@@ -124,6 +183,8 @@ def main(argv: list[str] | None = None) -> int:
         print("Error: --poll-interval must be positive.", file=sys.stderr)
         return 2
     try:
+        if args.verify:
+            return verify_job(args.job_id)
         return wait_for_job(args.job_id, poll_interval=args.poll_interval, out_file=args.out)
     except Exception as exc:  # noqa: BLE001
         print(f"Error: {exc}", file=sys.stderr)

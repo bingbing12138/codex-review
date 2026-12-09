@@ -155,6 +155,7 @@ def main(argv: list[str] | None = None) -> int:
             payload: dict[str, Any] = {
                 "session_id": args.followup,
                 "question": text_input,
+                "_launch_via": "cli",
             }
             if args.workspace:
                 payload["workspace_dir"] = args.workspace
@@ -168,6 +169,7 @@ def main(argv: list[str] | None = None) -> int:
         else:
             payload = {
                 "content": text_input,
+                "_launch_via": "cli",
             }
             if args.workspace:
                 payload["workspace_dir"] = args.workspace

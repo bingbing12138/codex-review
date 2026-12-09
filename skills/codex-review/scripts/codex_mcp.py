@@ -80,12 +80,39 @@ DEFAULT_CONFIG: dict[str, Any] = {
 SERVER_INSTRUCTIONS = (
     "AGY is the lead engineer and scientific investigator with final decision authority; "
     "Codex provides strictly advisory read-only second opinions. codex_review and codex_followup "
-    "launch detached background jobs with NO duration cap (returning job_id immediately). "
-    "Run `codex-review-wait <job_id>` via run_command (BypassSandbox: false, WaitMsBeforeAsync: 5000) "
-    "and end your turn to sleep with zero polling until automatic wakeup. Always verify Codex findings "
-    "against actual workspace code, math, and data before deciding: adopt verified fundamental defects "
-    "and ignore tone policing or stylistic nitpicks."
+    "launch detached background jobs with NO duration cap outside the terminal sandbox (returning job_id immediately). "
+    "Run `codex-review-wait <job_id>` via run_command (WaitMsBeforeAsync: 5000) "
+    "and end your turn to sleep with zero polling until automatic wakeup. "
+    "FAIL-CLOSED RULE: If a job returns [CODEX_FAILED] or is_error=true, NEVER substitute a Gemini self-audit "
+    "under a Codex label—report [CODEX_FAILED] verbatim with the raw error. Every completed Codex audit report "
+    "must include the verbatim `[Codex Verified]` attestation line from `codex-review-wait`. "
+    "Always verify Codex findings against actual workspace code, math, and data before deciding: "
+    "adopt verified fundamental defects and ignore tone policing or stylistic nitpicks."
 )
+
+
+def format_attestation_line(payload: dict[str, Any]) -> str:
+    """Build a canonical single-line machine-verified attestation header from job metadata."""
+    job_id = str(payload.get("job_id") or "unknown")
+    model = str(payload.get("model") or "unknown")
+    effort = str(payload.get("reasoning_effort") or payload.get("effort") or "model-default")
+    session_id = str(payload.get("session_id") or "unavailable")
+    elapsed = payload.get("elapsed_sec")
+    elapsed_str = f"{elapsed}s" if elapsed is not None else "unknown"
+    state = str(payload.get("state") or "unknown")
+    is_error = bool(payload.get("is_error"))
+    launch_via = str(payload.get("launch_via") or "unknown")
+
+    if state == "completed" and not is_error:
+        return (
+            f"[Codex Verified] job_id={job_id} | model={model} ({effort}) | "
+            f"session_id={session_id} | elapsed={elapsed_str} | state=completed | launch_via={launch_via}"
+        )
+    return (
+        f"[CODEX_FAILED] job_id={job_id} | model={model} ({effort}) | "
+        f"state={state} | elapsed={elapsed_str} | launch_via={launch_via} | "
+        "DO NOT substitute a Gemini self-audit under a Codex label"
+    )
 
 
 def _merge_config(raw: dict[str, Any]) -> dict[str, Any]:
@@ -548,6 +575,8 @@ def start_background_job(request_data: dict[str, Any]) -> dict[str, Any]:
     except OSError:
         pass
 
+    launch_via = str(request_data.get("launch_via") or "mcp")
+    request_data["launch_via"] = launch_via
     request_data["job_id"] = job_id
     _atomic_write_json(job_dir / "request.json", request_data)
 
@@ -557,6 +586,7 @@ def start_background_job(request_data: dict[str, Any]) -> dict[str, Any]:
         "job_id": job_id,
         "kind": request_data["kind"],
         "state": "running",
+        "launch_via": launch_via,
         "model": request_data["model"],
         "reasoning_effort": request_data["effort"] or "model-default",
         "timeout_sec": request_data["timeout_sec"],
@@ -734,6 +764,7 @@ def run_worker_main(job_dir_str: str) -> int:
     git_scope = req.get("git_scope")
     prompt_text = req["prompt"]
     initial_sid = req.get("session_id")
+    launch_via = str(req.get("launch_via") or "mcp")
 
     start_mono = time.monotonic()
     rc = 1
@@ -754,10 +785,18 @@ def run_worker_main(job_dir_str: str) -> int:
             with tempfile.TemporaryDirectory(prefix="codex-worker-") as tmpdir:
                 out_path = Path(tmpdir) / "codex_output.md"
 
-                if kind == "followup":
+                if kind == "followup" or initial_sid:
+                    resume_prompt = prompt_text
+                    if kind == "review" and git_scope:
+                        resume_prompt = (
+                            f"{prompt_text}\n\n"
+                            f"Run read-only git inspection commands (`git status`, `git diff`, etc.) "
+                            f"for scope `{git_scope}` before writing your review."
+                        )
                     cmd = base_cmd + [
                         "exec",
                         "resume",
+                        "--all",
                         initial_sid,
                         "--skip-git-repo-check",
                         "--json",
@@ -765,11 +804,41 @@ def run_worker_main(job_dir_str: str) -> int:
                         str(out_path),
                         "-",
                     ]
+                    used_subcommand = "exec resume"
                     rc, final_text, stderr_text, session_id, turn_failed, canceled, timed_out = (
                         _run_streaming_codex(
-                            cmd, prompt_text, workspace_dir, timeout_sec, out_path, job_dir, status, start_mono
+                            cmd, resume_prompt, workspace_dir, timeout_sec, out_path, job_dir, status, start_mono
                         )
                     )
+                    if (
+                        not canceled
+                        and not timed_out
+                        and rc != 0
+                        and not final_text
+                        and ("unexpected argument '--all'" in stderr_text or "cannot be used with" in stderr_text)
+                    ):
+                        fallback_resume_cmd = base_cmd + [
+                            "exec",
+                            "resume",
+                            initial_sid,
+                            "--skip-git-repo-check",
+                            "--json",
+                            "-o",
+                            str(out_path),
+                            "-",
+                        ]
+                        rc, final_text, stderr_text, session_id, turn_failed, canceled, timed_out = (
+                            _run_streaming_codex(
+                                fallback_resume_cmd,
+                                resume_prompt,
+                                workspace_dir,
+                                timeout_sec,
+                                out_path,
+                                job_dir,
+                                status,
+                                start_mono,
+                            )
+                        )
                 elif git_scope:
                     scope_flags = _parse_git_scope(git_scope)
                     review_cmd = base_cmd + [
@@ -861,29 +930,55 @@ def run_worker_main(job_dir_str: str) -> int:
 
         if canceled or (job_dir / "cancel.flag").exists():
             final_state = "canceled"
-        elif fatal_exc or timed_out or rc != 0 or turn_failed:
+        elif fatal_exc or timed_out or rc != 0 or turn_failed or not final_text.strip():
             final_state = "failed"
         else:
             final_state = "completed"
 
         is_error = final_state != "completed"
         title = "### Codex Follow-up Verification" if kind == "followup" else "### Codex Second-Opinion Review"
+        err_msg = (
+            fatal_exc
+            or ("Timed out." if timed_out else ("Canceled." if final_state == "canceled" else stderr_text))
+        )
+        if is_error and not err_msg:
+            if rc == 0 and not final_text.strip():
+                err_msg = "Codex exited 0 but produced an empty response."
+            else:
+                err_msg = f"Codex exited with code/signal {rc}."
+
+        done_payload = {
+            "job_id": job_id,
+            "kind": kind,
+            "state": final_state,
+            "is_error": is_error,
+            "exit_code": rc,
+            "launch_via": launch_via,
+            "model": model,
+            "reasoning_effort": effort or "model-default",
+            "session_id": session_id,
+            "workspace_dir": workspace_dir,
+            "elapsed_sec": elapsed,
+            "command": used_subcommand,
+            "report_path": str(job_dir / "report.md"),
+            "error": err_msg if is_error else None,
+        }
+        attestation = format_attestation_line(done_payload)
+        done_payload["attestation"] = attestation
+
         header_lines = [
+            attestation,
+            "",
             title,
             f"- **job_id**: `{job_id}`",
             f"- **state**: `{final_state}`",
+            f"- **launch_via**: `{launch_via}`",
             f"- **model**: `{model}`",
             f"- **reasoning_effort**: `{effort or 'model-default'}`",
             f"- **session_id**: `{session_id or 'unavailable'}`",
             f"- **elapsed_sec**: `{elapsed}`",
             f"- **command**: `{used_subcommand}`",
         ]
-        err_msg = (
-            fatal_exc
-            or ("Timed out." if timed_out else ("Canceled." if final_state == "canceled" else stderr_text))
-        )
-        if is_error and not err_msg:
-            err_msg = f"Codex exited with code/signal {rc}."
         if is_error and err_msg:
             header_lines.append(f"- **error**: {err_msg}")
 
@@ -894,25 +989,12 @@ def run_worker_main(job_dir_str: str) -> int:
         report_path = job_dir / "report.md"
         _atomic_write_text(report_path, report_md)
 
-        done_payload = {
-            "job_id": job_id,
-            "kind": kind,
-            "state": final_state,
-            "is_error": is_error,
-            "exit_code": rc,
-            "model": model,
-            "reasoning_effort": effort or "model-default",
-            "session_id": session_id,
-            "workspace_dir": workspace_dir,
-            "elapsed_sec": elapsed,
-            "command": used_subcommand,
-            "report_path": str(report_path),
-            "error": err_msg if is_error else None,
-        }
         status.update(
             {
                 "state": final_state,
                 "is_error": is_error,
+                "launch_via": launch_via,
+                "attestation": attestation,
                 "session_id": session_id,
                 "elapsed_sec": elapsed,
                 "heartbeat_ts": time.time(),
@@ -932,6 +1014,7 @@ def _format_launch_response(status: dict[str, Any]) -> dict[str, Any]:
         "job_id": status["job_id"],
         "kind": status["kind"],
         "state": status["state"],
+        "launch_via": status.get("launch_via", "mcp"),
         "model": status["model"],
         "reasoning_effort": status["reasoning_effort"],
         "timeout": "unlimited" if timeout_val == 0 else f"{timeout_val}s",
@@ -954,13 +1037,22 @@ def handle_codex_review(args: dict[str, Any]) -> dict[str, Any]:
     content = str(args.get("content") or "").strip()
     git_scope_raw = args.get("git_scope")
     git_scope = str(git_scope_raw).strip() if isinstance(git_scope_raw, str) and git_scope_raw.strip() else None
+    raw_sid = args.get("session_id")
+    session_id = str(raw_sid).strip() if isinstance(raw_sid, str) and raw_sid.strip() else None
 
     if not content and not git_scope:
         raise ValueError("Provide non-empty 'content' or 'git_scope'.")
     if git_scope:
         _parse_git_scope(git_scope)
 
-    workspace_dir = _validate_workspace(args.get("workspace_dir"))
+    raw_ws = args.get("workspace_dir")
+    if isinstance(raw_ws, str) and raw_ws.strip():
+        workspace_dir = _validate_workspace(raw_ws)
+    elif session_id:
+        saved_ws = _lookup_session_workspace(session_id)
+        workspace_dir = _validate_workspace(saved_ws) if saved_ws else _validate_workspace(None)
+    else:
+        workspace_dir = _validate_workspace(None)
     focus_files = args.get("focus_files") if isinstance(args.get("focus_files"), list) else None
     extra_instructions = args.get("extra_instructions") if isinstance(args.get("extra_instructions"), str) else None
 
@@ -977,9 +1069,12 @@ def handle_codex_review(args: dict[str, Any]) -> dict[str, Any]:
         git_scope=git_scope,
     )
 
+    launch_via = str(args.get("_launch_via") or "mcp")
     status = start_background_job(
         {
             "kind": "review",
+            "launch_via": launch_via,
+            "session_id": session_id,
             "model": model,
             "effort": effort,
             "codex_bin": codex_bin,
@@ -1021,9 +1116,11 @@ def handle_codex_followup(args: dict[str, Any]) -> dict[str, Any]:
         f"{question}"
     )
 
+    launch_via = str(args.get("_launch_via") or "mcp")
     status = start_background_job(
         {
             "kind": "followup",
+            "launch_via": launch_via,
             "session_id": session_id,
             "model": model,
             "effort": effort,
@@ -1236,6 +1333,10 @@ TOOLS_SPEC = [
                 "extra_instructions": {
                     "type": "string",
                     "description": "Optional extra focus points or constraints for this review.",
+                },
+                "session_id": {
+                    "type": "string",
+                    "description": "Optional prior Codex session_id to resume with full context (e.g., continuing from Stage 1 plan review into Stage 2 implementation review).",
                 },
                 "model": {
                     "type": "string",
